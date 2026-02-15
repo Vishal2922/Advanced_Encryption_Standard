@@ -1,8 +1,9 @@
 <?php
+
 class User {
     private $conn;
     private $table_name = "users";
-    private $token_table = "refresh_tokens"; // Trainer's separate table requirement
+    private $token_table = "refresh_tokens"; 
 
     // User profile properties
     public $id;
@@ -16,82 +17,110 @@ class User {
 
     /**
      * 1. Check if Email Exists (Login Logic)
+     * Uses Blind Index (email_hash) for secure searching.
      */
     public function emailExists() {
-        $query = "SELECT id, password FROM " . $this->table_name . " WHERE email = ? LIMIT 1";
+        // Blind index generation for the provided email
+        $emailHash = EncryptionHelper::generateHash($this->email);
+
+        $query = "SELECT id, password, name FROM " . $this->table_name . " WHERE email_hash = ? LIMIT 1";
         $stmt = $this->conn->prepare($query);
-        $stmt->execute([$this->email]);
+        $stmt->execute([$emailHash]);
 
         if ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
             $this->id = $row['id'];
             $this->password = $row['password']; 
+            
+            // Name-ai decrypt panni model property-la set pannuvom
+            if (!empty($row['name'])) {
+                $this->name = EncryptionHelper::decrypt($row['name']);
+            }
             return true;
         }
         return false;
     }
 
     /**
-     * 2. Create New User
+     * 2. Create New User with AES Encryption
      */
     public function create() {
-        $query = "INSERT INTO " . $this->table_name . " SET name = :name, email = :email, password = :password";
+        $query = "INSERT INTO " . $this->table_name . " 
+                  SET name = :name, email = :email, email_hash = :email_hash, password = :password";
+        
         $stmt = $this->conn->prepare($query);
 
-        $this->name = htmlspecialchars(strip_tags($this->name));
-        $this->email = htmlspecialchars(strip_tags($this->email));
+        // AES Encryption for PII fields
+        $encryptedName = EncryptionHelper::encrypt($this->name);
+        $encryptedEmail = EncryptionHelper::encrypt($this->email);
+        
+        // Blind Index for the email field
+        $emailHash = EncryptionHelper::generateHash($this->email);
 
-        $stmt->bindParam(':name', $this->name);
-        $stmt->bindParam(':email', $this->email);
+        $stmt->bindParam(':name', $encryptedName);
+        $stmt->bindParam(':email', $encryptedEmail);
+        $stmt->bindParam(':email_hash', $emailHash);
         $stmt->bindParam(':password', $this->password);
 
         return $stmt->execute();
     }
 
     /**
-     * 3. HASH AND STORE: Refresh Token-ai hash panni store pannuvom.
-     * Trainer structure: id, user_id, token_hash, expires_at.
+     * 3. Hash and Store Refresh Token with Security Context
      */
-    public function updateRefreshToken($userId, $plainToken) {
-        // Step A: Security-kaaga pazhaiya session tokens-ai delete pannuvom.
+    public function updateRefreshToken($userId, $plainToken, $ip, $ua_hash) {
+        // Step A: Security cleanup
         $deleteQuery = "DELETE FROM " . $this->token_table . " WHERE user_id = ?";
         $this->conn->prepare($deleteQuery)->execute([$userId]);
 
-        // Step B: Refresh token-ai password maadhiri hash pannuvom.
+        // Step B: Hash the refresh token
         $tokenHash = password_hash($plainToken, PASSWORD_BCRYPT);
         
-        // Step C: Expiry time-ai DATETIME format-la calculate pannuvom.
+        // Step C: Calculate Expiry
         $expiryDate = date('Y-m-d H:i:s', time() + (int)$_ENV['JWT_REFRESH_EXPIRY']);
         
-        $query = "INSERT INTO " . $this->token_table . " (user_id, token_hash, expires_at) 
-                  VALUES (:user_id, :token_hash, :expires_at)";
+        // Step D: Store context for Soft IP Validation
+        $query = "INSERT INTO " . $this->token_table . " 
+                  (user_id, token_hash, initial_ip, user_agent_hash, expires_at) 
+                  VALUES (:user_id, :token_hash, :initial_ip, :ua_hash, :expires_at)";
         
         $stmt = $this->conn->prepare($query);
         $stmt->bindParam(':user_id', $userId);
         $stmt->bindParam(':token_hash', $tokenHash);
+        $stmt->bindParam(':initial_ip', $ip);
+        $stmt->bindParam(':ua_hash', $ua_hash);
         $stmt->bindParam(':expires_at', $expiryDate);
         
         return $stmt->execute();
     }
 
     /**
-     * 4. VALIDATE WITH HASH: Plain token-ai hash-oda verify pannuvom.
+     * 4. Validate Token with Security Context
      */
     public function validateRefreshToken($userId, $plainToken) {
-        // User ID matum expiry check panni hash-ai edukkurohm.
-        $query = "SELECT token_hash FROM " . $this->token_table . " 
+        $query = "SELECT token_hash, initial_ip, user_agent_hash FROM " . $this->token_table . " 
                   WHERE user_id = :user_id AND expires_at > NOW() LIMIT 1";
         
         $stmt = $this->conn->prepare($query);
         $stmt->execute([':user_id' => $userId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        // password_verify moolama identity-ai confirm pannuvom.
         if ($row && password_verify($plainToken, $row['token_hash'])) {
-            // Success aanaal user context profile-ai return pannuvom.
+            // Success: Retrieve user context (Decrypting email for sync)
             $userQuery = "SELECT id, email FROM " . $this->table_name . " WHERE id = ?";
             $userStmt = $this->conn->prepare($userQuery);
             $userStmt->execute([$userId]);
-            return $userStmt->fetch(PDO::FETCH_ASSOC);
+            $userData = $userStmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($userData) {
+                // Decrypting the email to return to the controller for payload sync
+                $userData['email'] = EncryptionHelper::decrypt($userData['email']);
+                
+                return [
+                    'user' => $userData,
+                    'initial_ip' => $row['initial_ip'],
+                    'user_agent_hash' => $row['user_agent_hash']
+                ];
+            }
         }
         return false;
     }

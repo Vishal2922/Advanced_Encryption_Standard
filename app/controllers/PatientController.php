@@ -12,32 +12,74 @@ class PatientController
         $this->patient = new Patient($this->db);
     }
 
-    private function validateRequestData($data, $isPatch = false)
+    /**
+     * Industry Standard Validation & Duplicate Check
+     */
+    private function validateAndCheckDuplicates($data, $currentId = null)
     {
-        if (!$isPatch || isset($data['age'])) {
-            $age = $data['age'] ?? null;
+        $auth_email = AuthMiddleware::$currentUserEmail;
+        $email_to_validate = $data['user_email'] ?? $auth_email;
+
+        if (!filter_var($email_to_validate, FILTER_VALIDATE_EMAIL)) {
+            Response::json(400, "Invalid email format. Registration blocked.");
+            exit();
+        }
+
+        if (isset($data['age'])) {
+            $age = $data['age'];
             if ($age === null || !is_numeric($age) || $age < 0 || $age > 120) {
                 Response::json(400, "Invalid age. Age must be a number between 0 and 120.");
                 exit();
             }
         }
 
-        if (!$isPatch || isset($data['gender'])) {
-            $gender = $data['gender'] ?? '';
+        if (isset($data['gender'])) {
             $validGenders = ['Male', 'Female', 'Other', 'male', 'female', 'other'];
-            if (!in_array($gender, $validGenders)) {
+            if (!in_array($data['gender'], $validGenders)) {
                 Response::json(400, "Invalid gender. Must be 'Male', 'Female', or 'Other'.");
                 exit();
             }
         }
 
-        if (!$isPatch || isset($data['phone'])) {
-            $phone = $data['phone'] ?? '';
-            if (!preg_match('/^[0-9]{10}$/', $phone)) {
+        if (isset($data['phone'])) {
+            if (!preg_match('/^[0-9]{10}$/', $data['phone'])) {
                 Response::json(400, "Invalid phone number. Must be exactly 10 digits.");
                 exit();
             }
+
+            $phoneHash = EncryptionHelper::generateHash($data['phone']);
+            $query = "SELECT id FROM patients WHERE phone_hash = :hash AND id != :id LIMIT 1";
+            $stmt = $this->db->prepare($query);
+            $stmt->execute([':hash' => $phoneHash, ':id' => $currentId ?? 0]);
+
+            if ($stmt->fetch()) {
+                Response::json(400, "Duplicate Error: Phone number already exists.");
+                exit();
+            }
         }
+
+        $emailHash = EncryptionHelper::generateHash($auth_email);
+        $query = "SELECT id FROM patients WHERE email_hash = :hash AND id != :id LIMIT 1";
+        $stmt = $this->db->prepare($query);
+        $stmt->execute([':hash' => $emailHash, ':id' => $currentId ?? 0]);
+
+        if ($stmt->fetch()) {
+            Response::json(400, "Duplicate Error: You have already registered a patient profile.");
+            exit();
+        }
+    }
+
+    /**
+     * Encrypts PII fields for HIPAA-compliant storage
+     */
+    private function encryptPayload(&$data)
+    {
+        if (!empty($data['name']))       $data['name']     = EncryptionHelper::encrypt($data['name']);
+        if (!empty($data['age']))        $data['age']      = EncryptionHelper::encrypt($data['age']);
+        if (!empty($data['gender']))     $data['gender']   = EncryptionHelper::encrypt($data['gender']);
+        if (!empty($data['phone']))      $data['phone']    = EncryptionHelper::encrypt($data['phone']);
+        if (!empty($data['address']))    $data['address']  = EncryptionHelper::encrypt($data['address']);
+        if (!empty($data['user_email'])) $data['user_email'] = EncryptionHelper::encrypt($data['user_email']);
     }
 
     /**
@@ -46,18 +88,50 @@ class PatientController
     public function store()
     {
         $data = json_decode(file_get_contents("php://input"), true);
-        $this->validateRequestData($data);
+        $user_id = AuthMiddleware::$currentUserId;
+        $user_email = AuthMiddleware::$currentUserEmail;
 
-        $user_email = AuthMiddleware::$currentUserEmail; 
-        $phone = $data['phone'];
+        $this->validateAndCheckDuplicates($data);
+
+        $data['user_id'] = $user_id; 
+        $data['user_email'] = $user_email;
+        $data['phone_hash'] = EncryptionHelper::generateHash($data['phone']);
+        $data['email_hash'] = EncryptionHelper::generateHash($user_email);
+
+        $this->encryptPayload($data);
 
         try {
-            $data['user_email'] = $user_email; 
             if ($this->patient->create($data)) {
-                Response::json(201, "Patient created and linked to " . $user_email);
+                Response::json(201, "Patient record secured and linked to User ID: $user_id.");
             }
         } catch (PDOException $e) {
-            $this->handleDBError($e, $phone, $user_email);
+            $this->handleDBError($e, "PII Storage");
+        }
+    }
+
+    /**
+     * GET /api/patients/{id}
+     * FIXED: Added the missing 'show' method required by the Router.
+     */
+    public function show($id = null)
+    {
+        if (empty($id)) {
+            Response::json(400, "Patient ID is required.");
+            exit();
+        }
+
+        $auth_email = AuthMiddleware::$currentUserEmail;
+
+        // Using the updated 'read' method from Patient Model
+        $patientData = $this->patient->read($id, $auth_email);
+
+        if ($patientData) {
+            Response::json(200, [
+                "message" => "Patient record retrieved.",
+                "data" => $patientData 
+            ]);
+        } else {
+            Response::json(404, "Patient record not found or unauthorized access.");
         }
     }
 
@@ -74,27 +148,28 @@ class PatientController
         $data = json_decode(file_get_contents("php://input"), true);
         $auth_email = AuthMiddleware::$currentUserEmail;
 
-        $this->validateRequestData($data);
-
-        $existingPatient = $this->patient->readOnePublic($id);
-        
-        if (!$existingPatient) {
-            Response::json(404, "Update failed: Patient ID $id not found.");
+        $existing = $this->patient->readOnePublic($id);
+        if (!$existing || $existing['user_email'] !== $auth_email) {
+            Response::json(403, "Unauthorized access to patient record.");
             exit();
         }
 
-        if ($existingPatient['user_email'] !== $auth_email) {
-            Response::json(403, "Unauthorized: You cannot update this record.");
-            exit();
-        }
+        $this->validateAndCheckDuplicates($data, $id);
 
-        $finalData = array_merge($existingPatient, $data);
+        if (isset($data['phone'])) {
+            $data['phone_hash'] = EncryptionHelper::generateHash($data['phone']);
+        }
+        $data['email_hash'] = EncryptionHelper::generateHash($auth_email);
+        $data['user_email'] = $auth_email;
+
+        $this->encryptPayload($data);
 
         try {
-            $this->patient->update($id, $auth_email, $finalData); 
-            Response::json(200, "Patient updated successfully.");
+            if ($this->patient->update($id, $auth_email, $data)) {
+                Response::json(200, "Full record updated and encrypted.");
+            }
         } catch (PDOException $e) {
-            $this->handleDBError($e, $data['phone'] ?? $existingPatient['phone']);
+            $this->handleDBError($e, "PII Update");
         }
     }
 
@@ -111,102 +186,54 @@ class PatientController
         $data = json_decode(file_get_contents("php://input"), true);
         $auth_email = AuthMiddleware::$currentUserEmail;
 
-        $this->validateRequestData($data, true);
-
-        $existingPatient = $this->patient->readOnePublic($id);
-        if (!$existingPatient) {
-            Response::json(404, "Patch failed: Patient ID $id not found.");
+        $existing = $this->patient->readOnePublic($id);
+        if (!$existing || $existing['user_email'] !== $auth_email) {
+            Response::json(403, "Unauthorized access.");
             exit();
         }
 
-        if ($existingPatient['user_email'] !== $auth_email) {
-            Response::json(403, "Unauthorized: Ownership mismatch.");
-            exit();
+        $this->validateAndCheckDuplicates($data, $id);
+
+        if (isset($data['phone'])) {
+            $data['phone_hash'] = EncryptionHelper::generateHash($data['phone']);
         }
 
-        $finalData = array_merge($existingPatient, $data);
+        $data['email_hash'] = EncryptionHelper::generateHash($auth_email);
+        $data['user_email'] = $auth_email;
+
+        $this->encryptPayload($data);
 
         try {
-            if ($this->patient->update($id, $auth_email, $finalData)) {
-                Response::json(200, "Patient partially updated successfully.");
+            if ($this->patient->partialUpdate($id, $auth_email, $data)) {
+                Response::json(200, "Field updated without data loss.");
             }
         } catch (PDOException $e) {
-            $this->handleDBError($e, $data['phone'] ?? $existingPatient['phone']);
+            $this->handleDBError($e, "Partial Update");
         }
     }
 
     /**
-     * DELETE /api/patients/{id}
-     * FIXED: execute() panniya piragu rowCount() check pannurhom
+     * GET /api/patients
      */
-    public function destroy($id = null)
-    {
-        if (empty($id)) {
-            Response::json(400, "Delete Error: Patient ID is required.");
-            exit();
-        }
-
-        $auth_email = AuthMiddleware::$currentUserEmail;
-
-        try {
-            // Step 1: Query-ai prepare panni Statement object-ai vaangurohm
-            $stmt = $this->patient->delete($id, $auth_email, false); 
-            
-            // Step 2: Query-ai execute pannurohm
-            if ($stmt->execute()) {
-                // Step 3: Success aanaal rowCount() check pannurohm
-                if ($stmt->rowCount() > 0) {
-                    Response::json(200, "Patient deleted successfully.");
-                } else {
-                    Response::json(403, "Delete failed: Not authorized or ID not found.");
-                }
-            }
-        } catch (PDOException $e) {
-            Response::json(500, "System Error: " . $e->getMessage());
-        }
-    }
-
     public function index()
     {
         $user_email = AuthMiddleware::$currentUserEmail;
+        $patients = $this->patient->readAll();
 
-        if (!$user_email) {
-            Response::json(401, "Unauthorized: User context missing.");
-            exit();
-        }
-
-        $stmt = $this->patient->readAll(); 
-        $patients = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $responseData = [
+        Response::json(200, [
             "system_info" => [
                 "request_by" => $user_email,
-                "total_records_in_system" => count($patients),
+                "total_records" => count($patients),
                 "server_time" => date("Y-m-d H:i:s")
             ],
-            "patient_records" => $patients
-        ];
-
-        Response::json(200, $responseData);
+            "patient_records" => $patients 
+        ]);
     }
 
-    public function show($id)
+    private function handleDBError($e, $label)
     {
-        $row = $this->patient->readOnePublic($id);
-        
-        if ($row) {
-            Response::json(200, $row);
-        } else {
-            Response::json(404, "Patient ID $id not found.");
-        }
-    }
-
-    private function handleDBError($e, $phone, $email = '')
-    {
-        if ($e->getCode() == 23000 && str_contains($e->getMessage(), 'Duplicate entry')) {
-            Response::json(400, "Duplicate Error: Phone number ($phone) is already registered.");
-        } else if (str_contains($e->getMessage(), '1452')) {
-            Response::json(404, "Error: No user account found for '" . $email . "'.");
+        if ($e->getCode() == 23000) {
+            Response::json(400, "Data Integrity Error: Duplicate or Invalid Reference.");
         } else {
             Response::json(500, "System Error: " . $e->getMessage());
         }

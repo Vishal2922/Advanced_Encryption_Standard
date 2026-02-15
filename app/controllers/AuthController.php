@@ -10,7 +10,8 @@ class AuthController
     }
 
     /**
-     * 1. REGISTER: Unga original validation logic matum Gmail check apdiye irukku.
+     * 1. REGISTER: Industry standard validation with @gmail.com restriction.
+     * Uses Internal AES Encryption via User Model.
      */
     public function register()
     {
@@ -20,12 +21,12 @@ class AuthController
             Response::json(400, "Name, Email and Password are required");
         }
 
-        // Unga specific @gmail.com check
+        // Email Format & Gmail Domain Check
         if (!filter_var($data['email'], FILTER_VALIDATE_EMAIL) || !str_ends_with($data['email'], '@gmail.com')) {
             Response::json(400, "Invalid email. Only @gmail.com addresses are accepted.");
         }
 
-        // Unga strong password regex
+        // Strong Password Regex
         $passwordRegex = '/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$/';
         if (!preg_match($passwordRegex, $data['password'])) {
             Response::json(400, "Password weak! Must be >= 8 chars with uppercase, lowercase, number, and special char.");
@@ -35,20 +36,25 @@ class AuthController
         $user->name = $data['name'];
         $user->email = $data['email'];
 
+        // Model internally checks via email_hash (Blind Index)
         if ($user->emailExists()) {
             Response::json(400, "Email already exists");
         }
 
+        // Standard Hashing for password
         $user->password = password_hash($data['password'], PASSWORD_DEFAULT);
 
+        // Model internally encrypts Name and Email before INSERT
         if ($user->create()) {
-            Response::json(201, "User registered successfully");
+            Response::json(201, "User registered successfully with encrypted PII.");
         } else {
             Response::json(500, "Unable to register user due to a system error");
         }
     }
 
-    
+    /**
+     * 2. LOGIN: Captures Security Context (IP & User-Agent)
+     */
     public function login()
     {
         $data = $_POST['body'] ?? json_decode(file_get_contents("php://input"), true);
@@ -60,29 +66,33 @@ class AuthController
         $user = new User($this->db);
         $user->email = $data['email'];
 
+        // emailExists() now finds the user via email_hash
         if ($user->emailExists()) {
             if (password_verify($data['password'], $user->password)) {
 
                 $payload = [
                     "user_id" => $user->id,
-                    "email" => $user->email
+                    "email" => $user->email // This is the plain email used for JWT payload
                 ];
 
                 $accessToken = JWT::generateAccessToken($payload);
                 $refreshToken = JWT::generateRefreshToken($payload);
 
-                // CSRF Token Generation & Storage in Session
+                // SECURITY CONTEXT: For Soft IP Validation
+                $current_ip = $_SERVER['REMOTE_ADDR']; 
+                $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown'; 
+                $ua_hash = hash('sha256', $user_agent);
+
+                // CSRF Token Generation
                 if (session_status() === PHP_SESSION_NONE) {
                     session_start();
                 }
-                $csrfToken = bin2hex(random_bytes(32)); //64 chars string
+                $csrfToken = bin2hex(random_bytes(32));
                 $_SESSION['csrf_token'] = $csrfToken;
 
-                /**
-                 * EXISTING SECURITY: Hashed Refresh Token in DB.
-                 */
-                if (!$user->updateRefreshToken($user->id, $refreshToken)) {
-                    Response::json(500, "Error saving session.");
+                // DB UPDATE: Store security context in refresh_tokens table
+                if (!$user->updateRefreshToken($user->id, $refreshToken, $current_ip, $ua_hash)) {
+                    Response::json(500, "Error saving session context.");
                 }
 
                 setcookie('refresh_token', $refreshToken, [
@@ -95,9 +105,10 @@ class AuthController
                 Response::json(200, [
                     "message" => "Login successful",
                     "access_token" => $accessToken,
-                    "csrf_token" => $csrfToken, // CSRF sent in JSON body
+                    "csrf_token" => $csrfToken,
                     "access_token_expiry" => (int)$_ENV['JWT_ACCESS_EXPIRY'] . " seconds",
-                    "refresh_token_validity" => "Session active for 1 day"
+                    "refresh_token_validity" => "Session active for 1 day",
+                    "security_info" => ["logged_in_from" => $current_ip]
                 ]);
             } else {
                 Response::json(401, "Invalid password");
@@ -106,12 +117,12 @@ class AuthController
             Response::json(404, "User not found");
         }
     }
-    
 
-    // 3. TOKEN REFRESH
+    /**
+     * 3. TOKEN REFRESH: Implements Soft IP Validation & Risk Scoring
+     */
     public function refresh()
     {
-        // 1. Header Extraction (Expired Access Token)
         $headers = getallheaders();
         $authHeader = $headers['Authorization'] ?? $headers['authorization'] ?? null;
         $currentAccessToken = null;
@@ -120,36 +131,22 @@ class AuthController
             $currentAccessToken = $matches[1];
         }
 
-        // Access Token illai-naa block
         if (!$currentAccessToken) {
             Response::json(401, "Original Access Token is required.");
             exit();
         }
 
-        // Access Token innum valid-aa irundhaa refresh-ai block pannuvom
         if (JWT::verify($currentAccessToken)) {
             Response::json(403, "Access token is still valid. Manual refresh is forbidden.");
             exit();
         }
 
-        // 2. Cookie Extraction
         $refreshToken = $_COOKIE['refresh_token'] ?? null;
         if (!$refreshToken) {
             Response::json(401, "Refresh token cookie is missing.");
             exit();
         }
 
-        /**
-         * IP ADDRESS VALIDATION: (RESTORED)
-         * Token-la ulla IP-um current device IP-um match aaganum.
-         */
-        $refreshData = JWT::verify($refreshToken);
-        if (!$refreshData || $refreshData['ip'] !== $_SERVER['REMOTE_ADDR']) {
-            Response::json(403, "Security Alert: Device or Network mismatch detected.");
-            exit();
-        }
-
-        // 3. Payload Extraction from Access Token (Source of Truth)
         $tokenPayload = JWT::getPayload($currentAccessToken);
         if (!$tokenPayload) {
             Response::json(401, "Invalid access token structure.");
@@ -159,29 +156,46 @@ class AuthController
         $userId = (int)$tokenPayload['user_id'];
         $userModel = new User($this->db);
 
-        /**
-                                                 * DB HASH VALIDATION:
-         
-         */
-        $user = $userModel->validateRefreshToken($userId, $refreshToken);
+        // SOFT IP VALIDATION LOGIC
+        $session = $userModel->validateRefreshToken($userId, $refreshToken);
 
-        if ($user) {
-            /**
-             * PAYLOAD SYNC VALIDATION: (RESTORED)
-             */
-            if ((int)$user['id'] !== (int)$tokenPayload['user_id'] || $user['email'] !== $tokenPayload['email']) {
-                Response::json(403, "Security Alert: Access token payload mismatch with database record.");
+        if ($session) {
+            $riskScore = 0;
+            $current_ip = $_SERVER['REMOTE_ADDR'];
+            $current_ua = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown';
+            $current_ua_hash = hash('sha256', $current_ua);
+
+            // A. IP Check (Risk +2)
+            if ($session['initial_ip'] !== $current_ip) {
+                $riskScore += 2;
+                error_log("Suspicious IP change for User $userId: " . $session['initial_ip'] . " -> $current_ip");
+            }
+
+            // B. User-Agent Check (Risk +4)
+            if ($session['user_agent_hash'] !== $current_ua_hash) {
+                $riskScore += 4;
+            }
+
+            // C. Final Risk Action (Block if score >= 5)
+            if ($riskScore >= 5) {
+                $userModel->clearRefreshToken($userId);
+                setcookie('refresh_token', '', time() - 3600, '/');
+                Response::json(403, "Security Alert: Environment changed significantly. Please login again.");
                 exit();
             }
 
-            // --- All Validations Passed ---
+            $user = $session['user']; // Decrypted email is returned here from Model
+            if ((int)$user['id'] !== (int)$tokenPayload['user_id'] || $user['email'] !== $tokenPayload['email']) {
+                Response::json(403, "Security Alert: Access token payload mismatch.");
+                exit();
+            }
 
-            // 4. Regenerate New Pair (Token Rotation)
+            // Token Rotation
             $newAccess = JWT::generateAccessToken(["user_id" => $user['id'], "email" => $user['email']]);
             $newRefresh = JWT::generateRefreshToken(["user_id" => $user['id'], "email" => $user['email']]);
 
-            // DB Update with new Hash
-            $userModel->updateRefreshToken($user['id'], $newRefresh);
+            // Update DB with NEW context during rotation
+            $userModel->updateRefreshToken($user['id'], $newRefresh, $current_ip, $current_ua_hash);
 
             setcookie('refresh_token', $newRefresh, [
                 'expires' => time() + (int)$_ENV['JWT_REFRESH_EXPIRY'],
@@ -190,17 +204,17 @@ class AuthController
                 'samesite' => 'Strict'
             ]);
 
-            // 5. Send Response
             Response::json(200, [
                 "access_token" => $newAccess,
                 "expires_in" => (int)$_ENV['JWT_ACCESS_EXPIRY']
             ]);
         } else {
-            Response::json(401, "Invalid session: session not found . please login again.");
+            Response::json(401, "Invalid or expired session. Please login again.");
         }
     }
+
     /**
-     * 4. LOGOUT: User logic cleanup.
+     * 4. LOGOUT
      */
     public function logout()
     {
