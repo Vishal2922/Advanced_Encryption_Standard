@@ -44,7 +44,7 @@ class AuthController
         // Standard Hashing for password
         $user->password = password_hash($data['password'], PASSWORD_DEFAULT);
 
-        // Model internally encrypts Name and Email before INSERT
+        // Model internally encrypts Name and Email before INSERT trgiggers to model
         if ($user->create()) {
             Response::json(201, "User registered successfully with encrypted PII.");
         } else {
@@ -79,8 +79,8 @@ class AuthController
                 $refreshToken = JWT::generateRefreshToken($payload);
 
                 // SECURITY CONTEXT: For Soft IP Validation
-                $current_ip = $_SERVER['REMOTE_ADDR']; 
-                $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown'; 
+                $current_ip = $_SERVER['REMOTE_ADDR'];
+                $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown';
                 $ua_hash = hash('sha256', $user_agent);
 
                 // CSRF Token Generation
@@ -218,13 +218,14 @@ class AuthController
      */
     public function logout()
     {
+        // 1. Clear Refresh Token in DB
         $userId = AuthMiddleware::$currentUserId;
-
         if ($userId) {
             $user = new User($this->db);
             $user->clearRefreshToken($userId);
         }
 
+        // 2. Clear refresh_token Cookie
         setcookie('refresh_token', '', [
             'expires' => time() - 3600,
             'path' => '/',
@@ -232,6 +233,15 @@ class AuthController
             'samesite' => 'Strict'
         ]);
 
-        Response::json(200, ["message" => "Logged out successfully"]);
+        // 3. FIX: Clear PHP Session & PHPSESSID
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_unset();     //destroy all session variables
+            session_destroy();
+        }
+
+        // PHPSESSID destroy
+        setcookie('PHPSESSID', '', time() - 3600, '/');
+
+        Response::json(200, ["message" => "Logged out successfully. All sessions cleared."]);
     }
 }

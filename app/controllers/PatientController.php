@@ -70,16 +70,28 @@ class PatientController
     }
 
     /**
-     * Encrypts PII fields for HIPAA-compliant storage
+     * Encrypts PII fields for HIPAA-compliant storage------------------------------------------------------------------
      */
     private function encryptPayload(&$data)
     {
-        if (!empty($data['name']))       $data['name']     = EncryptionHelper::encrypt($data['name']);
-        if (!empty($data['age']))        $data['age']      = EncryptionHelper::encrypt($data['age']);
-        if (!empty($data['gender']))     $data['gender']   = EncryptionHelper::encrypt($data['gender']);
-        if (!empty($data['phone']))      $data['phone']    = EncryptionHelper::encrypt($data['phone']);
-        if (!empty($data['address']))    $data['address']  = EncryptionHelper::encrypt($data['address']);
-        if (!empty($data['user_email'])) $data['user_email'] = EncryptionHelper::encrypt($data['user_email']);
+        if (!empty($data['name'])) {
+            $data['name']     = EncryptionHelper::encrypt($data['name']);
+        }
+        if (!empty($data['age'])) {
+            $data['age']      = EncryptionHelper::encrypt($data['age']);
+        }
+        if (!empty($data['gender'])) {
+            $data['gender']   = EncryptionHelper::encrypt($data['gender']);
+        }
+        if (!empty($data['phone'])) {
+            $data['phone']    = EncryptionHelper::encrypt($data['phone']);
+        }
+        if (!empty($data['address'])) {
+            $data['address']  = EncryptionHelper::encrypt($data['address']);
+        }
+        if (!empty($data['user_email'])) {
+            $data['user_email'] = EncryptionHelper::encrypt($data['user_email']);
+        }
     }
 
     /**
@@ -93,12 +105,12 @@ class PatientController
 
         $this->validateAndCheckDuplicates($data);
 
-        $data['user_id'] = $user_id; 
+        $data['user_id'] = $user_id;
         $data['user_email'] = $user_email;
         $data['phone_hash'] = EncryptionHelper::generateHash($data['phone']);
         $data['email_hash'] = EncryptionHelper::generateHash($user_email);
 
-        $this->encryptPayload($data);
+        $this->encryptPayload($data); // Encrypt all PII fields before storage
 
         try {
             if ($this->patient->create($data)) {
@@ -128,7 +140,7 @@ class PatientController
         if ($patientData) {
             Response::json(200, [
                 "message" => "Patient record retrieved.",
-                "data" => $patientData 
+                "data" => $patientData
             ]);
         } else {
             Response::json(404, "Patient record not found or unauthorized access.");
@@ -162,7 +174,7 @@ class PatientController
         $data['email_hash'] = EncryptionHelper::generateHash($auth_email);
         $data['user_email'] = $auth_email;
 
-        $this->encryptPayload($data);
+        $this->encryptPayload($data); // Encrypt all PII fields before update
 
         try {
             if ($this->patient->update($id, $auth_email, $data)) {
@@ -201,7 +213,7 @@ class PatientController
         $data['email_hash'] = EncryptionHelper::generateHash($auth_email);
         $data['user_email'] = $auth_email;
 
-        $this->encryptPayload($data);
+        $this->encryptPayload($data); // Encrypt only the fields being updated for partial update
 
         try {
             if ($this->patient->partialUpdate($id, $auth_email, $data)) {
@@ -226,7 +238,7 @@ class PatientController
                 "total_records" => count($patients),
                 "server_time" => date("Y-m-d H:i:s")
             ],
-            "patient_records" => $patients 
+            "patient_records" => $patients
         ]);
     }
 
